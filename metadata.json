@@ -1,0 +1,6 @@
+{
+  "name": "V2Ray Passport",
+  "description": "V2Ray & Xray proxy client optimized for BlackBerry Passport square screen (1440x1440) and Android runtime, featuring VMess, VLESS, Trojan, SS, SOCKS support, subscription management, local proxy, live latency ping, routing rules, and real-time logs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
