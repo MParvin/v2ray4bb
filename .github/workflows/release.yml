@@ -1,0 +1,165 @@
+name: Release Build & Publish APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release Tag (e.g., v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+      is_prerelease:
+        description: 'Mark as Pre-release'
+        type: boolean
+        required: false
+        default: false
+      is_draft:
+        description: 'Create as Draft Release'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Release APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle Wrapper Executable
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+          else
+            gradle wrapper
+            chmod +x ./gradlew
+          fi
+
+      - name: Prepare Secrets & Environment
+        run: |
+          # Ensure .env exists to satisfy Secrets Gradle Plugin
+          if [ ! -f ".env" ]; then
+            if [ -f ".env.example" ]; then
+              cp .env.example .env
+            else
+              touch .env
+            fi
+          fi
+
+      - name: Decode Release Keystore (if secret provided)
+        id: setup_keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Keystore secret detected. Decoding to keystore file..."
+            echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
+            echo "KEYSTORE_PATH=${{ github.workspace }}/my-upload-key.jks" >> $GITHUB_ENV
+            echo "STORE_PASSWORD=${STORE_PASSWORD}" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=${KEY_PASSWORD}" >> $GITHUB_ENV
+          else
+            echo "No custom release keystore provided in secrets. Using debug keystore fallback."
+            if [ -f "debug.keystore.base64" ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            fi
+            echo "KEYSTORE_PATH=${{ github.workspace }}/debug.keystore" >> $GITHUB_ENV
+            echo "STORE_PASSWORD=android" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=android" >> $GITHUB_ENV
+          fi
+
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build Release & Debug APKs
+        run: ./gradlew assembleRelease assembleDebug --stacktrace
+
+      - name: Prepare Release Artifacts
+        id: prepare_artifacts
+        run: |
+          mkdir -p release_artifacts
+          
+          # Determine Version Name/Tag
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
+            TAG_NAME="${{ inputs.release_tag }}"
+          else
+            TAG_NAME="${GITHUB_REF_NAME}"
+          fi
+          echo "RELEASE_TAG=${TAG_NAME}" >> $GITHUB_ENV
+
+          # Copy and rename Release APK if generated
+          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -n "$RELEASE_APK" ] && [ -f "$RELEASE_APK" ]; then
+            cp "$RELEASE_APK" "release_artifacts/V2Ray-Passport-${TAG_NAME}-release.apk"
+            echo "Found release APK: $RELEASE_APK"
+          fi
+
+          # Copy and rename Debug APK
+          DEBUG_APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          if [ -n "$DEBUG_APK" ] && [ -f "$DEBUG_APK" ]; then
+            cp "$DEBUG_APK" "release_artifacts/V2Ray-Passport-${TAG_NAME}-debug.apk"
+            echo "Found debug APK: $DEBUG_APK"
+          fi
+
+          # Generate SHA256 Checksums
+          cd release_artifacts
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+
+      - name: Upload Artifacts to Workflow Run
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2ray-passport-${{ env.RELEASE_TAG }}
+          path: release_artifacts/*
+          retention-days: 30
+
+      - name: Create GitHub Release & Upload APKs
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "V2Ray Passport ${{ env.RELEASE_TAG }}"
+          body: |
+            ### V2Ray Passport Release `${{ env.RELEASE_TAG }}`
+            
+            Optimized for square 1:1 display (BlackBerry Passport 1440x1440) and standard Android devices.
+            
+            #### Included Assets:
+            - **Release APK**: Signed APK optimized for production installation.
+            - **Debug APK**: Debug build with full verbose logs and test configurations.
+            - **SHA256SUMS.txt**: Cryptographic hash checksums for package integrity verification.
+            
+            #### Core Capabilities:
+            - Protocols: VMess, VLESS, Trojan, Shadowsocks, SOCKS5, HTTP
+            - Transports: WebSocket, gRPC, TCP, HTTP/2, QUIC, mKCP
+            - Local listeners: SOCKS5 (127.0.0.1:10808) & HTTP (127.0.0.1:10809)
+            - Built-in Proxy Auto-Config (PAC) script generator
+            - Physical QWERTY keyboard shortcuts support
+          draft: ${{ github.event.inputs.is_draft || false }}
+          prerelease: ${{ github.event.inputs.is_prerelease || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') }}
+          generate_release_notes: true
+          files: |
+            release_artifacts/*.apk
+            release_artifacts/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
